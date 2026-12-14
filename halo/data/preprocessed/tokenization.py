@@ -5,6 +5,8 @@ import logging
 from collections.abc import Callable
 from typing import Any
 
+import pyarrow as pa
+import pyarrow.compute as pc
 import torch
 from datasets import Dataset, Features
 from jinja2 import TemplateError
@@ -103,6 +105,23 @@ def resolve_label_eos_token_ids(config: PreprocessingConfig, tokenizer: PreTrain
     return resolve_eos_token_ids(tokenizer, hf_config, generation_config)
 
 
+def _keep_raw_text(table: pa.Table):
+    """Apply the scalar keep rule to a raw-text Arrow batch of integer lists."""
+    ids = table["input_ids"].combine_chunks()
+    masks = table["attention_mask"].combine_chunks()
+    nonempty = pc.fill_null(pc.greater(pc.list_value_length(ids), 0), False).to_numpy(zero_copy_only=False)
+    visible = masks.is_null().to_numpy(zero_copy_only=False).copy()
+    if masks.null_count:
+        # A null list may still have child values. Flattening skips those
+        # children while list_parent_indices keeps them.
+        masks = pc.fill_null(masks, pa.scalar([], type=masks.type))
+    parent = pc.list_parent_indices(masks).to_numpy()
+    values = pc.list_flatten(masks)
+    nonzero = pc.fill_null(pc.not_equal(values, 0), False).to_numpy(zero_copy_only=False)
+    visible[parent[nonzero]] = True
+    return nonempty & visible
+
+
 def _drop_rejected_rows(
     tokenized: Dataset,
     config: PreprocessingConfig,
@@ -111,15 +130,33 @@ def _drop_rejected_rows(
     stage: str,
     cause: str,
     context: str,
+    raw_text: bool = False,
 ) -> Dataset:
     """Refuses a split that lost every row: a config error, and ``cause`` names the ones that apply to ``stage``."""
     original_len = len(tokenized)
-    tokenized = coordinated_filter(
-        tokenized,
-        is_valid_example,
-        desc=f"filtering {split_name}",
-        num_proc=resolve_map_num_proc(config.num_proc),
+    schema = tokenized.features.arrow_schema
+    default_format = {
+        "type": None, "columns": tokenized.column_names, "format_kwargs": {}, "output_all_columns": False,
+    }
+    use_arrow = (
+        raw_text
+        and tokenized.format == default_format
+        and set(schema.names) == {"input_ids", "attention_mask"}
+        and all(
+            (pa.types.is_list(field.type) or pa.types.is_large_list(field.type))
+            and pa.types.is_integer(field.type.value_type)
+            for field in schema
+        )
     )
+    num_proc = resolve_map_num_proc(config.num_proc)
+    desc = f"filtering {split_name}"
+    if use_arrow:
+        tokenized = coordinated_filter(
+            tokenized.with_format("arrow"), _keep_raw_text, desc=desc, num_proc=num_proc,
+            batched=True, batch_size=1000,
+        ).with_format(None)
+    else:
+        tokenized = coordinated_filter(tokenized, is_valid_example, desc=desc, num_proc=num_proc)
     filtered_len = len(tokenized)
 
     if original_len > 0 and filtered_len == 0:
@@ -244,6 +281,7 @@ def tokenize_dataset(
         config,
         split_name,
         stage="tokenization",
+        raw_text=config.mode == "text",
         cause=(
             "a wrong field name (check conversation_field / text_field) or an "
             "assistant_message_template that does not match the rendered assistant turn"
